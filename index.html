@@ -1,0 +1,356 @@
+﻿<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bike FP Game</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --panel: #111a2b;
+      --line: #2d3f5f;
+      --text: #e7eefc;
+      --sub: #9db0d3;
+      --accent: #45b7ff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Yu Gothic UI", "Meiryo", sans-serif;
+      background:
+        radial-gradient(circle at 20% 10%, #1f2e4b 0, #1f2e4b00 35%),
+        linear-gradient(180deg, #0b1220 0, #080d17 100%);
+      color: var(--text);
+      padding: 10px;
+    }
+    .app {
+      width: min(1180px, 100%);
+      margin: 0 auto;
+      display: grid;
+      gap: 10px;
+    }
+    .hud {
+      border: 2px solid var(--line);
+      border-radius: 12px;
+      background: var(--panel);
+      padding: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .chip, button {
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: #0a1424;
+      color: var(--text);
+      padding: 6px 10px;
+      font-weight: 700;
+      font-size: 14px;
+    }
+    button { border-radius: 10px; cursor: pointer; }
+    #msg { margin-left: auto; color: var(--sub); font-weight: 700; }
+    .stage {
+      border: 2px solid var(--line);
+      border-radius: 12px;
+      overflow: hidden;
+      background: #000;
+    }
+    canvas {
+      width: 100%;
+      display: block;
+      aspect-ratio: 16 / 9;
+      background: #000;
+    }
+    .help {
+      color: var(--sub);
+      font-size: 12px;
+      margin: 0;
+    }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <section class="hud">
+      <span class="chip">速度: <span id="speed">0</span> km/h</span>
+      <span class="chip">ギア: <span id="gear">N</span></span>
+      <span class="chip">LAP: <span id="lap">0</span>/3</span>
+      <span class="chip">TIME: <span id="time">0.00</span>s</span>
+      <span class="chip">BEST: <span id="best">-</span></span>
+      <button id="restartBtn">リスタート</button>
+      <span id="msg">一人称視点 / W加速 Sブレーキ A,D旋回 / Rリセット</span>
+    </section>
+    <section class="stage">
+      <canvas id="view" width="1280" height="720"></canvas>
+    </section>
+    <p class="help">開始線を通過するとラップ開始。3周でゴール。</p>
+  </main>
+
+  <script>
+    const canvas = document.getElementById("view");
+    const ctx = canvas.getContext("2d");
+
+    const ui = {
+      speed: document.getElementById("speed"),
+      gear: document.getElementById("gear"),
+      lap: document.getElementById("lap"),
+      time: document.getElementById("time"),
+      best: document.getElementById("best"),
+      msg: document.getElementById("msg"),
+      restartBtn: document.getElementById("restartBtn")
+    };
+
+    const keys = new Set();
+    const TRACK_R1 = 58;
+    const TRACK_R2 = 88;
+    const TRACK_CENTER = (TRACK_R2 + TRACK_R1) / 2;
+
+    const state = {
+      x: TRACK_CENTER,
+      y: 0,
+      a: Math.PI / 2,
+      speed: 0,
+      steerVisual: 0,
+      lap: 0,
+      started: false,
+      time: 0,
+      best: null,
+      finished: false,
+      passedStartGate: false,
+      wobble: 0
+    };
+
+    function setMsg(t) { ui.msg.textContent = t; }
+
+    function wrap(a) {
+      while (a < -Math.PI) a += Math.PI * 2;
+      while (a > Math.PI) a -= Math.PI * 2;
+      return a;
+    }
+
+    function updateHud() {
+      const kmh = Math.max(0, Math.floor(state.speed * 22));
+      ui.speed.textContent = kmh;
+      ui.gear.textContent = kmh < 5 ? "N" : (kmh < 40 ? "1" : kmh < 80 ? "2" : kmh < 120 ? "3" : "4");
+      ui.lap.textContent = state.lap;
+      ui.time.textContent = state.time.toFixed(2);
+      ui.best.textContent = state.best == null ? "-" : `${state.best.toFixed(2)}s`;
+    }
+
+    function isOnTrack(px, py) {
+      const r = Math.hypot(px, py);
+      return r >= TRACK_R1 && r <= TRACK_R2;
+    }
+
+    function reset() {
+      state.x = TRACK_CENTER;
+      state.y = 0;
+      state.a = Math.PI / 2;
+      state.speed = 0;
+      state.lap = 0;
+      state.started = false;
+      state.time = 0;
+      state.finished = false;
+      state.passedStartGate = false;
+      state.wobble = 0;
+      setMsg("一人称視点 / W加速 Sブレーキ A,D旋回 / Rリセット");
+      updateHud();
+    }
+
+    function update(dt) {
+      if (!state.finished && state.started) state.time += dt;
+
+      const accel = keys.has("KeyW") || keys.has("ArrowUp");
+      const brake = keys.has("KeyS") || keys.has("ArrowDown");
+      const left = keys.has("KeyA") || keys.has("ArrowLeft");
+      const right = keys.has("KeyD") || keys.has("ArrowRight");
+
+      if (accel) state.speed += dt * 8.8;
+      if (brake) state.speed -= dt * 11.5;
+      state.speed -= dt * 1.8;
+      state.speed = Math.max(0, Math.min(7.4, state.speed));
+
+      const turnPower = (0.7 + state.speed * 0.28) * dt;
+      if (state.speed > 0.05) {
+        if (left) state.a -= turnPower;
+        if (right) state.a += turnPower;
+      }
+      state.a = wrap(state.a);
+
+      // 描画用の見た目ステア。向き角そのものではなく入力から作る
+      if (left) state.steerVisual -= dt * 2.5;
+      if (right) state.steerVisual += dt * 2.5;
+      if (!left && !right) state.steerVisual *= 0.9;
+      state.steerVisual = Math.max(-1.2, Math.min(1.2, state.steerVisual));
+
+      const nx = state.x + Math.cos(state.a) * state.speed * dt * 11;
+      const ny = state.y + Math.sin(state.a) * state.speed * dt * 11;
+      if (isOnTrack(nx, ny)) {
+        state.x = nx;
+        state.y = ny;
+      } else {
+        state.speed *= 0.78;
+      }
+
+      const nearGate = Math.abs(state.y) < 2.0 && state.x > 0 && Math.hypot(state.x, state.y) > TRACK_R1;
+      if (nearGate && !state.passedStartGate) {
+        state.passedStartGate = true;
+        if (!state.started) {
+          state.started = true;
+          state.time = 0;
+          state.lap = 1;
+          setMsg("LAP 1 スタート");
+        } else if (!state.finished) {
+          state.lap += 1;
+          if (state.lap > 3) {
+            state.finished = true;
+            state.started = false;
+            if (state.best == null || state.time < state.best) state.best = state.time;
+            setMsg(`ゴール! TIME ${state.time.toFixed(2)}s`);
+          } else {
+            setMsg(`LAP ${state.lap} へ`);
+          }
+        }
+      }
+      if (!nearGate) state.passedStartGate = false;
+
+      state.wobble += dt * (2 + state.speed * 5);
+      updateHud();
+    }
+
+    function drawSkyAndGround(horizon) {
+      const sky = ctx.createLinearGradient(0, 0, 0, horizon);
+      sky.addColorStop(0, "#77a8dd");
+      sky.addColorStop(1, "#a8c8eb");
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, canvas.width, horizon);
+
+      const ground = ctx.createLinearGradient(0, horizon, 0, canvas.height);
+      ground.addColorStop(0, "#3b6a3f");
+      ground.addColorStop(1, "#294a2d");
+      ctx.fillStyle = ground;
+      ctx.fillRect(0, horizon, canvas.width, canvas.height - horizon);
+    }
+
+    function drawRoadPerspective() {
+      const bob = Math.sin(state.wobble) * (state.speed > 0.2 ? 4 : 1);
+      const horizon = canvas.height * 0.43 + bob;
+      drawSkyAndGround(horizon);
+
+      // 見た目用のカーブ量。常に中央を基準にする
+      const roadBend = state.steerVisual * (0.018 + state.speed * 0.0045);
+      const segments = 100;
+      const centerX = canvas.width / 2;
+
+      for (let i = segments; i >= 1; i--) {
+        const z1 = i / segments;
+        const z2 = (i - 1) / segments;
+
+        const y1 = horizon + (canvas.height - horizon) * (1 - 1 / (z1 * 13 + 1));
+        const y2 = horizon + (canvas.height - horizon) * (1 - 1 / (z2 * 13 + 1));
+
+        const roadHalf1 = canvas.width * (0.03 + z1 * 0.43);
+        const roadHalf2 = canvas.width * (0.03 + z2 * 0.43);
+
+        const cx1 = centerX + canvas.width * roadBend * z1 * z1;
+        const cx2 = centerX + canvas.width * roadBend * z2 * z2;
+
+        ctx.fillStyle = (i % 2 === 0) ? "#2e5b2f" : "#2a522b";
+        ctx.beginPath();
+        ctx.moveTo(0, y1);
+        ctx.lineTo(canvas.width, y1);
+        ctx.lineTo(canvas.width, y2);
+        ctx.lineTo(0, y2);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = (i % 2 === 0) ? "#5b5e66" : "#61656f";
+        ctx.beginPath();
+        ctx.moveTo(cx1 - roadHalf1, y1);
+        ctx.lineTo(cx1 + roadHalf1, y1);
+        ctx.lineTo(cx2 + roadHalf2, y2);
+        ctx.lineTo(cx2 - roadHalf2, y2);
+        ctx.closePath();
+        ctx.fill();
+
+        // 路肩
+        if (i % 3 === 0) {
+          ctx.fillStyle = "#e9e4cb";
+          ctx.beginPath();
+          ctx.moveTo(cx1 - roadHalf1, y1);
+          ctx.lineTo(cx1 - roadHalf1 + roadHalf1 * 0.08, y1);
+          ctx.lineTo(cx2 - roadHalf2 + roadHalf2 * 0.08, y2);
+          ctx.lineTo(cx2 - roadHalf2, y2);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.moveTo(cx1 + roadHalf1 - roadHalf1 * 0.08, y1);
+          ctx.lineTo(cx1 + roadHalf1, y1);
+          ctx.lineTo(cx2 + roadHalf2, y2);
+          ctx.lineTo(cx2 + roadHalf2 - roadHalf2 * 0.08, y2);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        // センターライン
+        if (i % 8 < 5) {
+          ctx.fillStyle = "#f7f2cc";
+          ctx.beginPath();
+          ctx.moveTo(cx1 - roadHalf1 * 0.03, y1);
+          ctx.lineTo(cx1 + roadHalf1 * 0.03, y1);
+          ctx.lineTo(cx2 + roadHalf2 * 0.03, y2);
+          ctx.lineTo(cx2 - roadHalf2 * 0.03, y2);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+
+      const sx = canvas.width / 2;
+      const sy = canvas.height * 0.9;
+      ctx.fillStyle = "#151821";
+      ctx.fillRect(sx - 170, sy - 70, 340, 70);
+      ctx.strokeStyle = "#2a354c";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(sx - 220, sy - 30);
+      ctx.lineTo(sx - 120, sy - 78);
+      ctx.moveTo(sx + 220, sy - 30);
+      ctx.lineTo(sx + 120, sy - 78);
+      ctx.stroke();
+      ctx.fillStyle = "#0b1020";
+      ctx.beginPath();
+      ctx.arc(sx, sy - 38, 28, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#45b7ff";
+      ctx.font = "bold 16px Meiryo";
+      ctx.textAlign = "center";
+      ctx.fillText(`${Math.floor(state.speed * 22)} km/h`, sx, sy - 32);
+    }
+
+    function loop(now) {
+      if (!loop.last) loop.last = now;
+      const dt = Math.min(0.033, (now - loop.last) / 1000);
+      loop.last = now;
+      update(dt);
+      drawRoadPerspective();
+      requestAnimationFrame(loop);
+    }
+
+    window.addEventListener("keydown", (e) => {
+      if (["KeyW","KeyA","KeyS","KeyD","ArrowUp","ArrowLeft","ArrowDown","ArrowRight","KeyR"].includes(e.code)) e.preventDefault();
+      if (e.code === "KeyR") reset();
+      keys.add(e.code);
+    });
+    window.addEventListener("keyup", (e) => keys.delete(e.code));
+    window.addEventListener("blur", () => {
+      keys.clear();
+      state.steerVisual = 0;
+    });
+    ui.restartBtn.addEventListener("click", reset);
+
+    reset();
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
